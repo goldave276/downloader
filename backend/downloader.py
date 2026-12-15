@@ -1,12 +1,14 @@
 
 import html
 import http.cookiejar
+import ipaddress
 import json
 import os
 import re
 import shutil
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
@@ -24,13 +26,32 @@ BASE_TEMP_DIR.mkdir(parents=True, exist_ok=True)
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 
+def _validate_public_url(url: str) -> str:
+    """Vérifie que l'URL est HTTP(S) publique (protection anti-SSRF basique)."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("URL invalide.")
+    if host in ("localhost", "127.0.0.1", "::1") or host.endswith((".local", ".internal")):
+        raise ValueError("URL locale ou privée non autorisée.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError("Adresse IP privée non autorisée.")
+    except ValueError as exc:
+        if "non autorisée" in str(exc):
+            raise
+    return url
+
+
 def extract_url(raw_text: str) -> str | None:
     """Extrait la première URL valide trouvée dans un texte partagé."""
     match = URL_REGEX.search(raw_text.strip())
     if not match:
         return None
     # Enlève d'éventuels signes de ponctuation collés à la fin du lien
-    return match.group(0).rstrip(".,);!?")
+    cleaned = match.group(0).rstrip(".,);!?")
+    return _validate_public_url(cleaned)
 
 
 def detect_platform(url: str) -> str:
@@ -103,7 +124,12 @@ def cleanup_job_files(job_id: str) -> None:
 
 def cleanup_expired_jobs(max_age_seconds: int = 900) -> None:
     now = time.time()
-    expired = [jid for jid, rec in jobs.items() if (now - rec.created_at) > max_age_seconds]
+    expired = [
+        jid
+        for jid, rec in jobs.items()
+        if (rec.status in ("ready", "error") and (now - rec.created_at) > max_age_seconds)
+        or (now - rec.created_at) > max_age_seconds * 4
+    ]
     for jid in expired:
         cleanup_job_files(jid)
         jobs.pop(jid, None)
@@ -115,14 +141,36 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+_PREVIEW_UAS = (
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "Discordbot/2.0; +https://discordapp.com",
+    BROWSER_UA,
+)
+
 _META_VIDEO_PATTERNS = [
     re.compile(r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']', re.I),
     re.compile(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::secure_url)?["\']', re.I),
+    re.compile(r'"playable_url_quality_hd"\s*:\s*"(https?://[^"]+)"', re.I),
+    re.compile(r'"playable_url"\s*:\s*"(https?://[^"]+)"', re.I),
+    re.compile(r'"playback_url"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"contentUrl"\s*:\s*"(https?://[^"]+)"', re.I),
-    re.compile(r'"video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"(https?://[^"]+)"', re.I),
+    re.compile(r'"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"video_url"\s*:\s*"(https?://[^"]+)"', re.I),
+    re.compile(r'<video[^>]+src=["\'](https?://[^"\']+)["\']', re.I),
     re.compile(r'(https?://[^"\'\s<>]+?\.mp4(?:\?[^"\'\s<>]*)?)', re.I),
 ]
+
+
+def _normalize_embedded_html(raw_html: str) -> str:
+    return (
+        html.unescape(raw_html)
+        .replace(r"\/", "/")
+        .replace(r"\u0026", "&")
+        .replace(r"\u002F", "/")
+        .replace(r"\u002f", "/")
+        .replace(r"\u003D", "=")
+        .replace(r"\u003d", "=")
+    )
 
 
 def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str | None:
@@ -137,24 +185,35 @@ def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str
             pass
 
     opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(
-        page_url,
-        headers={
-            "User-Agent": BROWSER_UA,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
-        },
-    )
-    with opener.open(req, timeout=20) as resp:
-        raw_html = resp.read().decode("utf-8", errors="ignore")
+    candidate_urls = [page_url]
+    if "threads.net" in page_url:
+        candidate_urls.append(page_url.replace("threads.net", "threads.com", 1))
+    elif "threads.com" in page_url:
+        candidate_urls.append(page_url.replace("threads.com", "threads.net", 1))
 
-    normalized = html.unescape(raw_html).replace(r"\/", "/").replace(r"\u0026", "&")
-    for pattern in _META_VIDEO_PATTERNS:
-        match = pattern.search(normalized)
-        if match:
-            candidate = match.group(1).strip()
-            if candidate.startswith("http"):
-                return candidate
+    for target_url in candidate_urls:
+        for ua in _PREVIEW_UAS:
+            req = urllib.request.Request(
+                target_url,
+                headers={
+                    "User-Agent": ua,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+                },
+            )
+            try:
+                with opener.open(req, timeout=20) as resp:
+                    raw_html = resp.read().decode("utf-8", errors="ignore")
+            except Exception:
+                continue
+
+            normalized = _normalize_embedded_html(raw_html)
+            for pattern in _META_VIDEO_PATTERNS:
+                match = pattern.search(normalized)
+                if match:
+                    candidate = match.group(1).strip()
+                    if candidate.startswith("http"):
+                        return candidate
     return None
 
 
@@ -253,7 +312,10 @@ def run_download(job_id: str) -> None:
             elif job.platform in ("Threads", "Snapchat"):
                 fallback_url = _extract_fallback_video_url(job.url, cookies_path)
                 if not fallback_url:
-                    raise
+                    raise RuntimeError(
+                        f"Impossible d'extraire la vidéo depuis {job.platform} "
+                        "(post privé, sans vidéo ou bloqué par la plateforme)."
+                    )
             else:
                 raise
 
