@@ -8,6 +8,7 @@ export interface JobRecord {
   progress: number;
   title: string | null;
   filename: string | null;
+  download_token?: string | null;
   error: string | null;
 }
 

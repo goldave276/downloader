@@ -66,7 +66,19 @@ export async function downloadJobFile(
   apiKey: string,
   jobId: string,
   fallbackFilename: string,
+  downloadToken?: string | null,
 ): Promise<void> {
+  if (downloadToken) {
+    const directUrl = `${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/file?token=${encodeURIComponent(downloadToken)}`;
+    const link = document.createElement('a');
+    link.href = directUrl;
+    link.download = fallbackFilename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return;
+  }
+
   const res = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/file`, {
     headers: buildHeaders(apiKey),
   });

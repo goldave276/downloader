@@ -98,6 +98,7 @@ export default function App() {
                 apiKey,
                 latest.job_id,
                 latest.filename ?? 'video.mp4',
+                latest.download_token,
               );
               pushHistory(latest);
               setIsBusy(false);
