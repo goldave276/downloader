@@ -20,12 +20,15 @@ load_dotenv()
 
 app = FastAPI(title="Down API")
 
-# Autorise le frontend (Vite) à appeler le backend
+# Autorise le frontend (Vite) à appeler le backend (configurable via CORS_ORIGINS)
+cors_origins_raw = os.getenv("CORS_ORIGINS", "*").strip()
+cors_origins = [o.strip() for o in cors_origins_raw.split(",") if o.strip()] if cors_origins_raw else ["*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=cors_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
 
