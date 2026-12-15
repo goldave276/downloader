@@ -32,11 +32,41 @@ app.add_middleware(
 )
 
 
+def _get_api_secret() -> str:
+    return os.getenv("API_SECRET", "").strip()
+
+
+def _get_invite_keys() -> list[str]:
+    raw = os.getenv("INVITE_KEYS", "").strip()
+    return [k.strip() for k in raw.split(",") if k.strip()] if raw else []
+
+
 def verify_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    """Vérifie la clé secrète si API_SECRET est configurée sur le serveur."""
-    expected = os.getenv("API_SECRET", "").strip()
-    if expected and x_api_key != expected:
-        raise HTTPException(status_code=401, detail="Clé API invalide.")
+    """Vérifie la clé secrète (admin ou invité) si configurée sur le serveur."""
+    expected = _get_api_secret()
+    invites = _get_invite_keys()
+    if not expected and not invites:
+        return
+    provided = (x_api_key or "").strip()
+    if not provided:
+        raise HTTPException(status_code=401, detail="Clé API manquante.")
+    if expected and hmac.compare_digest(provided, expected):
+        return
+    if any(hmac.compare_digest(provided, k) for k in invites):
+        return
+    raise HTTPException(status_code=401, detail="Clé API invalide.")
+
+
+def verify_admin_key(x_api_key: str | None = Header(default=None)) -> None:
+    """Réservé à la clé admin API_SECRET (ex. mise à jour yt-dlp)."""
+    expected = _get_api_secret()
+    if not expected:
+        if _get_invite_keys():
+            raise HTTPException(status_code=403, detail="Action réservée à l'administrateur.")
+        return
+    provided = (x_api_key or "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=403, detail="Action réservée à l'administrateur.")
 
 
 class CreateJobRequest(BaseModel):
@@ -89,7 +119,7 @@ def download_job_file(
         background=BackgroundTask(cleanup_job_files, job_id),
     )
 
-@app.post("/api/update-ytdlp", dependencies=[Depends(verify_api_key)])
+@app.post("/api/update-ytdlp", dependencies=[Depends(verify_admin_key)])
 async def update_ytdlp() -> dict[str, str]:
     proc = await asyncio.to_thread(
         subprocess.run,
