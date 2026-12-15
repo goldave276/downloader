@@ -181,6 +181,13 @@ export default function App() {
     }
   };
 
+  const cancelDownload = () => {
+    stopPolling();
+    setIsBusy(false);
+    setActiveJob(null);
+    setToastMsg('Suivi annulé.');
+  };
+
   const clearHistory = () => {
     setHistory([]);
     localStorage.removeItem(STORAGE_HISTORY);
@@ -301,6 +308,11 @@ export default function App() {
                 style={{ width: `${Math.max(4, Math.min(100, activeJob.progress))}%` }}
               />
             </div>
+            {isBusy && (
+              <button type="button" className="link-btn" onClick={cancelDownload} style={{ alignSelf: 'flex-end' }}>
+                Annuler
+              </button>
+            )}
           </>
         )}
 
