@@ -135,6 +135,19 @@ export default function App() {
     if (autoShareHandledRef.current) return;
     autoShareHandledRef.current = true;
 
+    // Configuration automatique via fragment #invite=<cle> (jamais envoyé au serveur)
+    const hash = window.location.hash.replace(/^#/, '');
+    if (hash) {
+      const hashParams = new URLSearchParams(hash);
+      const inviteKey = hashParams.get('invite')?.trim();
+      if (inviteKey) {
+        localStorage.setItem(STORAGE_API_KEY, inviteKey);
+        setApiKey(inviteKey);
+        setToastMsg('Clé d’accès configurée.');
+        window.history.replaceState({}, '', window.location.pathname + window.location.search);
+      }
+    }
+
     const params = new URLSearchParams(window.location.search);
     const candidates = [params.get('url'), params.get('text'), params.get('title')]
       .map((v) => v?.trim() ?? '')
