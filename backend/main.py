@@ -1,11 +1,12 @@
 import asyncio
+import hmac
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -64,11 +65,19 @@ def get_job_status(job_id: str) -> dict[str, object]:
     return job.to_public_dict()
 
 
-@app.get("/api/jobs/{job_id}/file", dependencies=[Depends(verify_api_key)])
-def download_job_file(job_id: str) -> FileResponse:
+@app.get("/api/jobs/{job_id}/file")
+def download_job_file(
+    job_id: str,
+    token: str | None = Query(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> FileResponse:
     job = jobs.get(job_id)
     if not job or job.status != "ready" or not job.file_path or not job.file_path.is_file():
         raise HTTPException(status_code=404, detail="Fichier non prêt.")
+
+    token_ok = bool(token and job.download_token and hmac.compare_digest(token, job.download_token))
+    if not token_ok:
+        verify_api_key(x_api_key)
 
     return FileResponse(
         path=job.file_path,

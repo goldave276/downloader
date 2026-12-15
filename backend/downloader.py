@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -63,7 +64,7 @@ def detect_platform(url: str) -> str:
         return "TikTok"
     if "snapchat.com" in lower:
         return "Snapchat"
-    if "x.com" in lower or "twitter.com" in lower or "t.co" in lower:
+    if "x.com" in lower or "twitter.com" in lower or "t.co" in lower or "fxtwitter.com" in lower or "vxtwitter.com" in lower:
         return "X"
     if "threads.net" in lower or "threads.com" in lower:
         return "Threads"
@@ -82,6 +83,7 @@ class JobRecord:
     title: str | None = None
     filename: str | None = None
     file_path: Path | None = None
+    download_token: str | None = None
     error: str | None = None
     created_at: float = field(default_factory=time.time)
 
@@ -94,6 +96,7 @@ class JobRecord:
             "progress": round(self.progress, 1),
             "title": self.title,
             "filename": self.filename,
+            "download_token": self.download_token if self.status == "ready" else None,
             "error": self.error,
         }
 
@@ -307,9 +310,12 @@ def run_download(job_id: str) -> None:
             if job.platform == "X":
                 x_result = _extract_x_fallback_video_url(job.url)
                 if not x_result:
-                    raise
+                    raise RuntimeError(
+                        "Impossible d'extraire la vidéo depuis X "
+                        "(post privé, sans vidéo ou bloqué)."
+                    )
                 fallback_url, fallback_title = x_result
-            elif job.platform in ("Threads", "Snapchat"):
+            elif job.platform in ("Threads", "Snapchat", "Instagram", "Pinterest"):
                 fallback_url = _extract_fallback_video_url(job.url, cookies_path)
                 if not fallback_url:
                     raise RuntimeError(
@@ -338,6 +344,7 @@ def run_download(job_id: str) -> None:
 
         job.file_path = output_file
         job.filename = output_file.name
+        job.download_token = secrets.token_urlsafe(24)
         job.progress = 100.0
         job.status = "ready"
     except Exception as exc:
