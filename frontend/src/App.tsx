@@ -37,13 +37,15 @@ export default function App() {
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
 
   const pollTimerRef = useRef<number | null>(null);
+  const pollRunIdRef = useRef(0);
   const autoShareHandledRef = useRef(false);
 
   const normalizedBaseUrl = backendUrl.trim().replace(/\/+$/, '');
 
   const stopPolling = useCallback(() => {
+    pollRunIdRef.current += 1;
     if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
   }, []);
@@ -81,9 +83,12 @@ export default function App() {
         const created = await createDownloadJob(normalizedBaseUrl, apiKey, cleanUrl);
         setActiveJob(created);
 
-        pollTimerRef.current = window.setInterval(async () => {
+        const runId = ++pollRunIdRef.current;
+        const pollOnce = async () => {
+          if (pollRunIdRef.current !== runId) return;
           try {
             const latest = await fetchJobStatus(normalizedBaseUrl, apiKey, created.job_id);
+            if (pollRunIdRef.current !== runId) return;
             setActiveJob(latest);
 
             if (latest.status === 'ready') {
@@ -101,12 +106,21 @@ export default function App() {
               stopPolling();
               setIsBusy(false);
               setErrorMsg(latest.error ?? 'Échec du téléchargement.');
+            } else {
+              pollTimerRef.current = window.setTimeout(() => {
+                void pollOnce();
+              }, 1000);
             }
           } catch (pollErr) {
+            if (pollRunIdRef.current !== runId) return;
             stopPolling();
             setIsBusy(false);
             setErrorMsg(pollErr instanceof Error ? pollErr.message : 'Connexion perdue.');
           }
+        };
+
+        pollTimerRef.current = window.setTimeout(() => {
+          void pollOnce();
         }, 1000);
       } catch (err) {
         setIsBusy(false);
@@ -121,7 +135,10 @@ export default function App() {
     autoShareHandledRef.current = true;
 
     const params = new URLSearchParams(window.location.search);
-    const sharedRaw = params.get('url') ?? params.get('text') ?? params.get('title');
+    const candidates = [params.get('url'), params.get('text'), params.get('title')]
+      .map((v) => v?.trim() ?? '')
+      .filter(Boolean);
+    const sharedRaw = candidates.find((v) => extractUrlFromText(v) !== null) ?? candidates[0];
     if (sharedRaw) {
       window.history.replaceState({}, '', '/');
       void startDownload(sharedRaw);
@@ -240,27 +257,36 @@ export default function App() {
       )}
 
       <section className="card">
-        <div className="input-row">
-          <input
-            type="url"
-            className="input"
-            placeholder="Colle un lien Insta, TikTok, X, Threads, Snap..."
-            value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
-            disabled={isBusy}
-          />
-          <button type="button" className="secondary-btn" onClick={() => void handlePaste()} disabled={isBusy}>
-            Coller
-          </button>
-        </div>
-        <button
-          type="button"
-          className="primary-btn"
-          onClick={() => void startDownload(urlInput)}
-          disabled={isBusy || !urlInput.trim()}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!isBusy && urlInput.trim()) {
+              void startDownload(urlInput);
+            }
+          }}
+          style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
-          {isBusy ? 'Téléchargement en cours...' : 'Télécharger (Qualité max)'}
-        </button>
+          <div className="input-row">
+            <input
+              type="url"
+              className="input"
+              placeholder="Colle un lien Insta, TikTok, X, Threads, Snap..."
+              value={urlInput}
+              onChange={(e) => setUrlInput(e.target.value)}
+              disabled={isBusy}
+            />
+            <button type="button" className="secondary-btn" onClick={() => void handlePaste()} disabled={isBusy}>
+              Coller
+            </button>
+          </div>
+          <button
+            type="submit"
+            className="primary-btn"
+            disabled={isBusy || !urlInput.trim()}
+          >
+            {isBusy ? 'Téléchargement en cours...' : 'Télécharger (Qualité max)'}
+          </button>
+        </form>
 
         {activeJob && (
           <>
