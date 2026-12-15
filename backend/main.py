@@ -97,12 +97,16 @@ if FRONTEND_DIST.is_dir():
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str) -> FileResponse:
-        target = FRONTEND_DIST / full_path
-        if full_path and target.is_file():
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Endpoint introuvable.")
+
+        dist_root = FRONTEND_DIST.resolve()
+        target = (dist_root / full_path).resolve()
+        if full_path and target.is_relative_to(dist_root) and target.is_file():
             media_type = None
             if target.suffix == ".webmanifest":
                 media_type = "application/manifest+json"
             elif target.suffix == ".js":
                 media_type = "application/javascript"
             return FileResponse(target, media_type=media_type)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        return FileResponse(dist_root / "index.html")
