@@ -317,8 +317,13 @@ export default function App() {
             </div>
             <div className="progress-track">
               <div
-                className="progress-fill"
-                style={{ width: `${Math.max(4, Math.min(100, activeJob.progress))}%` }}
+                className={`progress-fill${activeJob.status === 'error' ? ' is-error' : ''}`}
+                style={{
+                  width:
+                    activeJob.status === 'error'
+                      ? `${Math.min(100, activeJob.progress)}%`
+                      : `${Math.max(4, Math.min(100, activeJob.progress))}%`,
+                }}
               />
             </div>
             {isBusy && (

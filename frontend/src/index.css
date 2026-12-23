@@ -198,6 +198,10 @@ body {
   transition: width 0.25s ease;
 }
 
+.progress-fill.is-error {
+  background: var(--danger);
+}
+
 .status-row {
   display: flex;
   justify-content: space-between;
@@ -299,6 +303,7 @@ body {
 }
 
 .empty-hint {
+  display: block;
   color: var(--muted);
   font-size: 0.86rem;
   line-height: 1.45;
