@@ -318,6 +318,92 @@ def _normalize_embedded_html(raw_html: str) -> str:
     )
 
 
+def _extract_best_video_version(normalized_html: str) -> str | None:
+    """Choisit la vidéo de plus haute résolution dans les tableaux JSON video_versions (Meta/IG/Threads)."""
+    best_url: str | None = None
+    best_area = -1
+    for block in re.finditer(r'"video_versions"\s*:\s*\[([^\]]+)\]', normalized_html, re.I):
+        for obj in re.finditer(r'\{([^{}]+)\}', block.group(1)):
+            chunk = obj.group(1)
+            url_match = re.search(r'"url"\s*:\s*"(https?://[^"]+)"', chunk, re.I)
+            if not url_match:
+                continue
+            candidate = url_match.group(1).strip()
+            if not _is_likely_video_url(candidate, 0):
+                continue
+            w_match = re.search(r'"width"\s*:\s*(\d+)', chunk)
+            h_match = re.search(r'"height"\s*:\s*(\d+)', chunk)
+            area = int(w_match.group(1)) * int(h_match.group(1)) if (w_match and h_match) else 0
+            if area > best_area:
+                best_area = area
+                best_url = candidate
+    return best_url
+
+
+def _is_watermarked_or_unplayable(fmt: dict[str, Any]) -> bool:
+    note = str(fmt.get("format_note") or "").lower()
+    vcodec = str(fmt.get("vcodec") or "").lower()
+    fmt_id = str(fmt.get("format_id") or "").lower()
+    return (
+        "watermark" in note
+        or "watermark" in fmt_id
+        or "unplayable" in note
+        or vcodec == "bytevc2"
+    )
+
+
+def _select_best_clean_format(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+    """Sélectionne la meilleure qualité sans filigrane et lisible (DASH ou progressif)."""
+    all_formats = list(ctx.get("formats") or [])
+    if not all_formats:
+        return []
+
+    def has_video(f: dict[str, Any]) -> bool:
+        return f.get("vcodec") not in (None, "none")
+
+    def has_audio(f: dict[str, Any]) -> bool:
+        return f.get("acodec") not in (None, "none")
+
+    def res_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, float, int]:
+        idx, f = item
+        w = int(f.get("width") or 0)
+        h = int(f.get("height") or 0)
+        return (w * h, int(f.get("preference") or 0), float(f.get("fps") or 0), float(f.get("tbr") or 0), idx)
+
+    indexed = list(enumerate(all_formats))
+    clean = [(i, f) for i, f in indexed if not _is_watermarked_or_unplayable(f)]
+    pool = clean if any(has_video(f) for _, f in clean) else [
+        (i, f) for i, f in indexed if "unplayable" not in str(f.get("format_note") or "").lower()
+    ] or indexed
+
+    progressive = [(i, f) for i, f in pool if has_video(f) and has_audio(f)]
+    video_only = [(i, f) for i, f in pool if has_video(f) and not has_audio(f)]
+    audio_only = [(i, f) for i, f in pool if has_audio(f) and not has_video(f)]
+
+    # yt-dlp passe les formats triés du moins bon au meilleur selon format_sort :
+    # l'index sert à départager les égalités en faveur du meilleur format (ex: H.264 > VP9).
+    best_prog = max(progressive, key=res_key) if progressive else None
+    best_v = max(video_only, key=res_key) if video_only else None
+    best_a = audio_only[-1][1] if audio_only else None
+
+    if best_v and best_a:
+        if not best_prog or res_key(best_v)[:4] > res_key(best_prog)[:4]:
+            v_fmt = best_v[1]
+            return [{
+                "format_id": f"{v_fmt['format_id']}+{best_a['format_id']}",
+                "ext": v_fmt.get("ext") or "mp4",
+                "requested_formats": [v_fmt, best_a],
+                "protocol": f"{v_fmt.get('protocol', '')}+{best_a.get('protocol', '')}",
+            }]
+    if best_prog:
+        return [best_prog[1]]
+    if best_v:
+        return [best_v[1]]
+    if best_a:
+        return [best_a]
+    return [pool[-1][1]]
+
+
 def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str | None:
     """Extrait l'URL vidéo directe depuis le HTML (secours pour Threads / Snapchat)."""
     handlers: list[urllib.request.BaseHandler] = []
@@ -353,6 +439,9 @@ def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str
                 continue
 
             normalized = _normalize_embedded_html(raw_html)
+            best_version = _extract_best_video_version(normalized)
+            if best_version:
+                return best_version
             for idx, pattern in enumerate(_META_VIDEO_PATTERNS):
                 for match in pattern.finditer(normalized):
                     candidate = match.group(1).strip()
@@ -378,9 +467,6 @@ def _pick_fx_video_url(node: dict[str, Any], index: int = 0) -> str | None:
     for item in ordered:
         if not isinstance(item, dict):
             continue
-        url = item.get("url")
-        if isinstance(url, str) and url.startswith(("http://", "https://")):
-            return _validate_public_url(url)
         formats = item.get("formats")
         if isinstance(formats, list):
             mp4s = [
@@ -393,6 +479,9 @@ def _pick_fx_video_url(node: dict[str, Any], index: int = 0) -> str | None:
             if mp4s:
                 best = max(mp4s, key=lambda f: int(f.get("bitrate") or 0))
                 return _validate_public_url(best["url"])
+        url = item.get("url")
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return _validate_public_url(url)
     return None
 
 
@@ -518,8 +607,8 @@ def run_download(job_id: str) -> None:
             job.progress = 96.0
 
     ydl_opts: dict[str, Any] = {
-        "format": "bv*+ba/b",                   # Meilleure vidéo + meilleur audio
-        "format_sort": ["res", "fps", "vcodec:h264", "acodec:aac"],  # Qualité max, priorité H.264/AAC compatible Android
+        "format": _select_best_clean_format,    # Qualité max sans filigrane (exclut watermarked & bytevc2)
+        "format_sort": ["res", "fps", "vcodec:h264", "acodec:aac"],  # Priorité H.264/AAC compatible Android à résolution égale
         "merge_output_format": "mp4",           # Fusion FFmpeg en .mp4
         "remux_video": "mp4",
         "noplaylist": True,
