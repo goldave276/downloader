@@ -123,7 +123,7 @@ def download_job_file(
 async def update_ytdlp() -> dict[str, str]:
     proc = await asyncio.to_thread(
         subprocess.run,
-        [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
+        [sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"],
         capture_output=True,
         text=True,
     )

@@ -9,6 +9,7 @@ import secrets
 import shutil
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -55,20 +56,24 @@ def extract_url(raw_text: str) -> str | None:
     return _validate_public_url(cleaned)
 
 
+def _host_matches(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith(f".{d}") for d in domains)
+
+
 def detect_platform(url: str) -> str:
-    """Détecte le réseau social à partir de l'URL."""
-    lower = url.lower()
-    if "instagram.com" in lower or "instagr.am" in lower:
+    """Détecte le réseau social à partir du nom de domaine."""
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    if _host_matches(host, ("instagram.com", "instagr.am")):
         return "Instagram"
-    if "tiktok.com" in lower:
+    if _host_matches(host, ("tiktok.com", "tiktokv.com")):
         return "TikTok"
-    if "snapchat.com" in lower:
+    if _host_matches(host, ("snapchat.com",)):
         return "Snapchat"
-    if "x.com" in lower or "twitter.com" in lower or "t.co" in lower or "fxtwitter.com" in lower or "vxtwitter.com" in lower:
+    if _host_matches(host, ("x.com", "twitter.com", "t.co", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com")):
         return "X"
-    if "threads.net" in lower or "threads.com" in lower:
+    if _host_matches(host, ("threads.net", "threads.com")):
         return "Threads"
-    if "pinterest." in lower or "pin.it" in lower:
+    if host == "pin.it" or re.search(r"(?:^|\.)pinterest\.[a-z.]+$", host):
         return "Pinterest"
     return "Web"
 
@@ -144,6 +149,9 @@ BROWSER_UA = (
     "Chrome/131.0.0.0 Safari/537.36"
 )
 
+# User-Agent applicatif dédié : api.vxtwitter.com bloque les UA Chrome via Cloudflare (403)
+X_API_UA = "Down/1.0"
+
 _PREVIEW_UAS = (
     "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
     "Discordbot/2.0; +https://discordapp.com",
@@ -156,12 +164,146 @@ _META_VIDEO_PATTERNS = [
     re.compile(r'"playable_url_quality_hd"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"playable_url"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"playback_url"\s*:\s*"(https?://[^"]+)"', re.I),
-    re.compile(r'"contentUrl"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"video_versions"\s*:\s*\[\s*\{[^}]*?"url"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'"video_url"\s*:\s*"(https?://[^"]+)"', re.I),
+    re.compile(r'"contentUrl"\s*:\s*"(https?://[^"]+)"', re.I),
     re.compile(r'<video[^>]+src=["\'](https?://[^"\']+)["\']', re.I),
     re.compile(r'(https?://[^"\'\s<>]+?\.mp4(?:\?[^"\'\s<>]*)?)', re.I),
 ]
+
+_NON_VIDEO_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".svg", ".avif", ".ico", ".bmp", ".css", ".js")
+_VIDEO_EXTENSIONS = (".mp4", ".m3u8", ".webm", ".mov", ".m4v")
+_NOISE_MP4_HINTS = ("/static/", "promo-banner", "placeholder", "favicon", "sprite")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _needs_redirect_resolution(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    path = (parsed.path or "").lower()
+    if _host_matches(host, ("vm.tiktok.com", "vt.tiktok.com", "instagr.am", "pin.it", "t.co")):
+        return True
+    if _host_matches(host, ("tiktok.com",)) and path.startswith("/t/"):
+        return True
+    if _host_matches(host, ("instagram.com",)) and path.startswith("/share/"):
+        return True
+    if _host_matches(host, ("snapchat.com",)) and path.startswith("/t/"):
+        return True
+    return False
+
+
+def _resolve_redirects(url: str) -> str:
+    """Suit les redirections des liens courts/de partage avec contrôle anti-SSRF à chaque saut."""
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+        },
+    )
+    try:
+        with opener.open(req, timeout=10) as resp:
+            final_url = resp.geturl()
+            if final_url and final_url.startswith(("http://", "https://")):
+                return _validate_public_url(final_url)
+    except ValueError:
+        raise
+    except Exception:
+        pass
+    return url
+
+
+def _normalize_platform_url(url: str, platform: str) -> tuple[str, str]:
+    """Résout les liens de partage et normalise les variantes non reconnues par yt-dlp."""
+    normalized = url
+    if _needs_redirect_resolution(normalized):
+        normalized = _resolve_redirects(normalized)
+        platform = detect_platform(normalized)
+
+    parsed = urllib.parse.urlparse(normalized)
+    host = (parsed.hostname or "").strip().lower()
+    path = parsed.path or ""
+
+    # Instagram : instagr.am -> www.instagram.com
+    if platform == "Instagram" and _host_matches(host, ("instagr.am",)):
+        normalized = urllib.parse.urlunparse(parsed._replace(netloc="www.instagram.com"))
+    # TikTok : m.tiktok.com/v/<id>.html -> https://www.tiktok.com/@i/video/<id>
+    elif platform == "TikTok" and _host_matches(host, ("tiktok.com",)):
+        m = re.match(r"^/v/(\d+)(?:\.html)?/?$", path, re.I)
+        if m:
+            normalized = f"https://www.tiktok.com/@i/video/{m.group(1)}"
+    # Snapchat : /@user/spotlight/<id> -> /spotlight/<id> (attendu par SnapchatSpotlightIE)
+    elif platform == "Snapchat" and _host_matches(host, ("snapchat.com",)):
+        m = re.match(r"^/@[^/]+/spotlight/(\w+)", path, re.I)
+        if m:
+            normalized = f"https://www.snapchat.com/spotlight/{m.group(1)}"
+    # X : domaines proxy/mobiles -> x.com (attendu par TwitterIE)
+    elif platform == "X" and _host_matches(
+        host, ("fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com", "mobile.twitter.com")
+    ):
+        normalized = urllib.parse.urlunparse(parsed._replace(netloc="x.com"))
+
+    return normalized, platform
+
+
+def _check_unsupported_media_url(url: str, platform: str, has_cookies: bool) -> None:
+    """Échoue tôt avec un message français clair pour les formats non vidéo ou protégés."""
+    path = (urllib.parse.urlparse(url).path or "").lower()
+    if platform == "TikTok":
+        if re.search(r"/photo/\d+", path):
+            raise RuntimeError("Ce lien TikTok est un carrousel photo (non pris en charge en vidéo).")
+        if re.search(r"/@[^/]+/live/?$|^/share/live/\d+", path):
+            raise RuntimeError("Les directs TikTok ne sont pas pris en charge.")
+        if path.startswith("/music/"):
+            raise RuntimeError("Ce lien TikTok pointe vers un son, pas une vidéo.")
+    elif platform == "Instagram":
+        if path.startswith("/stories/") and not has_cookies:
+            raise RuntimeError(
+                "Les Stories Instagram nécessitent un fichier cookies.txt sur le serveur."
+            )
+        if path.startswith("/reels/audio/"):
+            raise RuntimeError("Ce lien Instagram pointe vers un audio, pas une vidéo.")
+    elif platform == "X":
+        if path.startswith("/i/spaces/"):
+            raise RuntimeError("Les Espaces audio X ne sont pas pris en charge.")
+
+
+def _is_likely_video_url(candidate: str, pattern_index: int) -> bool:
+    """Écarte les images (ex: contentUrl .jpg Pinterest) et les URL MP4 parasites."""
+    lower = candidate.lower()
+    parsed = urllib.parse.urlparse(candidate)
+    path_lower = (parsed.path or "").lower()
+    if any(path_lower.endswith(ext) for ext in _NON_VIDEO_EXTENSIONS):
+        return False
+    # Pour contentUrl (index 7), exiger une extension vidéo ou un sous-domaine vidéo explicite
+    if pattern_index == 7:
+        has_vid_ext = any(ext in path_lower for ext in _VIDEO_EXTENSIONS)
+        has_vid_host = any(tok in (parsed.hostname or "").lower() for tok in ("video", "vod", "v1.", "v.pinimg"))
+        if not (has_vid_ext or has_vid_host):
+            return False
+    # Pour le pattern .mp4 générique (dernier), ignorer les bannières/assets statiques
+    if pattern_index == len(_META_VIDEO_PATTERNS) - 1 and any(h in lower for h in _NOISE_MP4_HINTS):
+        return False
+    try:
+        _validate_public_url(candidate)
+    except ValueError:
+        return False
+    return True
 
 
 def _normalize_embedded_html(raw_html: str) -> str:
@@ -211,56 +353,148 @@ def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str
                 continue
 
             normalized = _normalize_embedded_html(raw_html)
-            for pattern in _META_VIDEO_PATTERNS:
-                match = pattern.search(normalized)
-                if match:
+            for idx, pattern in enumerate(_META_VIDEO_PATTERNS):
+                for match in pattern.finditer(normalized):
                     candidate = match.group(1).strip()
-                    if candidate.startswith("http"):
+                    if candidate.startswith(("http://", "https://")) and _is_likely_video_url(candidate, idx):
                         return candidate
     return None
 
 
-def _extract_x_fallback_video_url(page_url: str) -> tuple[str, str | None] | None:
-    """Extrait l'URL vidéo directe d'un tweet via api.fxtwitter.com / api.vxtwitter.com."""
-    match = re.search(r"/status/(\d+)", page_url)
-    if not match:
+def _pick_fx_video_url(node: dict[str, Any], index: int = 0) -> str | None:
+    media = node.get("media")
+    if not isinstance(media, dict):
         return None
-    tweet_id = match.group(1)
+    videos = media.get("videos")
+    if not isinstance(videos, list) or not videos:
+        all_media = media.get("all")
+        if isinstance(all_media, list):
+            videos = [m for m in all_media if isinstance(m, dict) and m.get("type") in ("video", "gif")]
+        else:
+            videos = []
+    if not videos:
+        return None
+    ordered = [videos[index]] + [v for i, v in enumerate(videos) if i != index] if 0 <= index < len(videos) else videos
+    for item in ordered:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return _validate_public_url(url)
+        formats = item.get("formats")
+        if isinstance(formats, list):
+            mp4s = [
+                f for f in formats
+                if isinstance(f, dict)
+                and isinstance(f.get("url"), str)
+                and f["url"].startswith(("http://", "https://"))
+                and (f.get("container") == "mp4" or "mp4" in str(f.get("content_type", "")))
+            ]
+            if mp4s:
+                best = max(mp4s, key=lambda f: int(f.get("bitrate") or 0))
+                return _validate_public_url(best["url"])
+    return None
 
-    for api_url in (
-        f"https://api.fxtwitter.com/i/status/{tweet_id}",
-        f"https://api.vxtwitter.com/i/status/{tweet_id}",
-    ):
+
+def _pick_vx_video_url(node: dict[str, Any], index: int = 0) -> str | None:
+    media_ext = node.get("media_extended")
+    if not isinstance(media_ext, list):
+        return None
+    videos = [item for item in media_ext if isinstance(item, dict) and item.get("type") in ("video", "gif")]
+    if not videos:
+        return None
+    ordered = [videos[index]] + [v for i, v in enumerate(videos) if i != index] if 0 <= index < len(videos) else videos
+    for item in ordered:
+        url = item.get("url")
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return _validate_public_url(url)
+    return None
+
+
+def _extract_x_fallback_video_url(page_url: str) -> tuple[str, str | None]:
+    """Extrait l'URL vidéo directe d'un tweet via api.fxtwitter.com / api.vxtwitter.com."""
+    match = re.search(
+        r"(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com)/([^/]+)/status/(\d+)(?:/video/(\d+))?",
+        page_url,
+        re.I,
+    )
+    if match:
+        screen_name, tweet_id = match.group(1), match.group(2)
+        video_index = max(0, int(match.group(3)) - 1) if match.group(3) else 0
+    else:
+        id_match = re.search(r"/status/(\d+)(?:/video/(\d+))?", page_url)
+        if not id_match:
+            raise RuntimeError("Lien X incomplet (identifiant du post manquant).")
+        screen_name, tweet_id = "i", id_match.group(1)
+        video_index = max(0, int(id_match.group(2)) - 1) if id_match.group(2) else 0
+
+    saw_tweet_without_video = False
+    saw_not_found = False
+    saw_blocked = False
+    errors: list[str] = []
+
+    api_candidates = (
+        ("fxtwitter", f"https://api.fxtwitter.com/{urllib.parse.quote(screen_name)}/status/{tweet_id}"),
+        ("vxtwitter", f"https://api.vxtwitter.com/{urllib.parse.quote(screen_name)}/status/{tweet_id}"),
+    )
+    for provider, api_url in api_candidates:
         try:
-            req = urllib.request.Request(api_url, headers={"User-Agent": BROWSER_UA})
+            req = urllib.request.Request(
+                api_url,
+                headers={"User-Agent": X_API_UA, "Accept": "application/json"},
+            )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        except Exception:
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                saw_not_found = True
+            elif exc.code in (401, 403, 429):
+                saw_blocked = True
+            errors.append(f"{provider}: HTTP {exc.code}")
+            continue
+        except Exception as exc:
+            errors.append(f"{provider}: {type(exc).__name__}")
+            continue
+
+        if not isinstance(data, dict):
+            errors.append(f"{provider}: réponse invalide")
             continue
 
         # Format FxTwitter (tweet + éventuel tweet cité)
-        tweet = data.get("tweet")
-        if isinstance(tweet, dict):
-            title = (tweet.get("text") or "").strip()[:80] or None
-            for node in (tweet, tweet.get("quote")):
+        if provider == "fxtwitter":
+            tweet = data.get("tweet")
+            if isinstance(tweet, dict):
+                title = (tweet.get("text") or "").strip()[:80] or None
+                for node in (tweet, tweet.get("quote")):
+                    if not isinstance(node, dict):
+                        continue
+                    url = _pick_fx_video_url(node, video_index)
+                    if url:
+                        return url, title
+                saw_tweet_without_video = True
+            elif data.get("code") == 404:
+                saw_not_found = True
+            continue
+
+        # Format VxTwitter (tweet + éventuel quote / retweet)
+        if "media_extended" in data or "tweetID" in data:
+            title = (data.get("text") or "").strip()[:80] or None
+            for node in (data, data.get("qrt"), data.get("retweet")):
                 if not isinstance(node, dict):
                     continue
-                videos = (node.get("media") or {}).get("videos") or []
-                if isinstance(videos, list) and videos:
-                    url = videos[0].get("url")
-                    if isinstance(url, str) and url.startswith("http"):
-                        return url, title
+                url = _pick_vx_video_url(node, video_index)
+                if url:
+                    return url, title
+            saw_tweet_without_video = True
 
-        # Format VxTwitter
-        media_ext = data.get("media_extended") or []
-        if isinstance(media_ext, list):
-            title = (data.get("text") or "").strip()[:80] or None
-            for item in media_ext:
-                if isinstance(item, dict) and item.get("type") in ("video", "gif"):
-                    url = item.get("url")
-                    if isinstance(url, str) and url.startswith("http"):
-                        return url, title
-    return None
+    if saw_tweet_without_video:
+        raise RuntimeError("Ce post X ne contient aucune vidéo téléchargeable.")
+    if saw_not_found and not saw_blocked:
+        raise RuntimeError("Post X introuvable, supprimé ou privé.")
+    detail = f" ({', '.join(errors)})" if errors else ""
+    raise RuntimeError(
+        f"Impossible d'extraire la vidéo depuis X (post privé, sans vidéo ou bloqué){detail}."
+    )
 
 
 def run_download(job_id: str) -> None:
@@ -285,6 +519,7 @@ def run_download(job_id: str) -> None:
 
     ydl_opts: dict[str, Any] = {
         "format": "bv*+ba/b",                   # Meilleure vidéo + meilleur audio
+        "format_sort": ["res", "fps", "vcodec:h264", "acodec:aac"],  # Qualité max, priorité H.264/AAC compatible Android
         "merge_output_format": "mp4",           # Fusion FFmpeg en .mp4
         "remux_video": "mp4",
         "noplaylist": True,
@@ -296,32 +531,47 @@ def run_download(job_id: str) -> None:
     }
 
     cookies_path = Path(__file__).resolve().parent / "cookies.txt"
-    if cookies_path.is_file():
+    has_cookies = cookies_path.is_file()
+    if has_cookies:
         ydl_opts["cookiefile"] = str(cookies_path)
 
     try:
+        job.url, job.platform = _normalize_platform_url(job.url, job.platform)
+        _check_unsupported_media_url(job.url, job.platform, has_cookies)
+
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(job.url, download=True)
                 if isinstance(info, dict):
                     job.title = info.get("title") or job.platform
-        except Exception:
+        except Exception as primary_exc:
             fallback_title: str | None = None
             if job.platform == "X":
                 x_result = _extract_x_fallback_video_url(job.url)
-                if not x_result:
-                    raise RuntimeError(
-                        "Impossible d'extraire la vidéo depuis X "
-                        "(post privé, sans vidéo ou bloqué)."
-                    )
                 fallback_url, fallback_title = x_result
             elif job.platform in ("Threads", "Snapchat", "Instagram", "Pinterest"):
                 fallback_url = _extract_fallback_video_url(job.url, cookies_path)
                 if not fallback_url:
+                    hint = ""
+                    if job.platform == "Instagram" and not has_cookies:
+                        hint = " Ajoute cookies.txt si le compte ou le post demande une connexion."
                     raise RuntimeError(
                         f"Impossible d'extraire la vidéo depuis {job.platform} "
-                        "(post privé, sans vidéo ou bloqué par la plateforme)."
+                        f"(post privé, sans vidéo ou bloqué par la plateforme).{hint}"
                     )
+            elif job.platform == "TikTok":
+                msg = str(primary_exc)
+                if "403" in msg or "Forbidden" in msg or "blocked" in msg.lower():
+                    raise RuntimeError(
+                        "TikTok a bloqué la requête (403). Vérifie que curl_cffi est installé et que yt-dlp est à jour."
+                    ) from primary_exc
+                if "photo" in msg.lower() or "unsupported url" in msg.lower():
+                    raise RuntimeError(
+                        "Lien TikTok non pris en charge (carrousel photo, direct ou format privé)."
+                    ) from primary_exc
+                raise RuntimeError(
+                    "Impossible d'extraire la vidéo depuis TikTok (vidéo privée, supprimée ou bloquée)."
+                ) from primary_exc
             else:
                 raise
 
