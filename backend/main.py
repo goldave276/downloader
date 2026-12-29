@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import logging
 import os
 import subprocess
 import sys
@@ -17,6 +18,24 @@ from downloader import cleanup_job_files, create_job, jobs, run_download
 
 # Charge les variables du fichier .env s'il existe
 load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("down")
+
+
+def _get_max_concurrent_jobs() -> int:
+    raw = os.getenv("MAX_CONCURRENT_JOBS", "1").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+MAX_CONCURRENT_JOBS = _get_max_concurrent_jobs()
+_download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
 app = FastAPI(title="Down API")
 
@@ -78,6 +97,19 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+async def _run_download_limited(job_id: str) -> None:
+    """Exécute le téléchargement sous sémaphore pour éviter l'OOM Kill (ex. 512 Mo RAM)."""
+    async with _download_semaphore:
+        logger.info("job_start id=%s max_concurrent=%s", job_id, MAX_CONCURRENT_JOBS)
+        await asyncio.to_thread(run_download, job_id)
+        job = jobs.get(job_id)
+        if job:
+            if job.status == "error":
+                logger.warning("job_error id=%s platform=%s error=%s", job_id, job.platform, job.error)
+            else:
+                logger.info("job_done id=%s platform=%s status=%s", job_id, job.platform, job.status)
+
+
 @app.post("/api/jobs", dependencies=[Depends(verify_api_key)])
 async def start_download(payload: CreateJobRequest) -> dict[str, object]:
     try:
@@ -85,8 +117,9 @@ async def start_download(payload: CreateJobRequest) -> dict[str, object]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Lance le téléchargement en arrière-plan sans bloquer le serveur
-    asyncio.create_task(asyncio.to_thread(run_download, job.job_id))
+    logger.info("job_queued id=%s platform=%s", job.job_id, job.platform)
+    # Lance le téléchargement en arrière-plan sans dépasser la limite mémoire
+    asyncio.create_task(_run_download_limited(job.job_id))
     return job.to_public_dict()
 
 

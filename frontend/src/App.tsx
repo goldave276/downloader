@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  checkServerHealth,
   createDownloadJob,
   downloadJobFile,
   extractUrlFromText,
@@ -34,13 +35,50 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [isUpdatingEngine, setIsUpdatingEngine] = useState(false);
+  const [serverStatus, setServerStatus] = useState<'checking' | 'waking' | 'online' | 'offline'>('checking');
+  const [serverError, setServerError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
 
   const pollTimerRef = useRef<number | null>(null);
   const pollRunIdRef = useRef(0);
+  const verifyRunIdRef = useRef(0);
+  const wakingTimerRef = useRef<number | null>(null);
   const autoShareHandledRef = useRef(false);
 
   const normalizedBaseUrl = backendUrl.trim().replace(/\/+$/, '');
+
+  const verifyServer = useCallback(async (targetBaseUrl: string) => {
+    const runId = ++verifyRunIdRef.current;
+    if (wakingTimerRef.current !== null) {
+      window.clearTimeout(wakingTimerRef.current);
+      wakingTimerRef.current = null;
+    }
+
+    setServerStatus('checking');
+    setServerError(null);
+
+    // Si Render met plus de 4 s à répondre, c'est probablement un cold start
+    wakingTimerRef.current = window.setTimeout(() => {
+      if (verifyRunIdRef.current === runId) {
+        setServerStatus('waking');
+      }
+    }, 4000);
+
+    try {
+      await checkServerHealth(targetBaseUrl, 60_000);
+      if (verifyRunIdRef.current !== runId) return;
+      setServerStatus('online');
+    } catch (err) {
+      if (verifyRunIdRef.current !== runId) return;
+      setServerStatus('offline');
+      setServerError(err instanceof Error ? err.message : 'Serveur inaccessible.');
+    } finally {
+      if (verifyRunIdRef.current === runId && wakingTimerRef.current !== null) {
+        window.clearTimeout(wakingTimerRef.current);
+        wakingTimerRef.current = null;
+      }
+    }
+  }, []);
 
   const stopPolling = useCallback(() => {
     pollRunIdRef.current += 1;
@@ -158,8 +196,17 @@ export default function App() {
       void startDownload(sharedRaw);
     }
 
-    return () => stopPolling();
-  }, [startDownload, stopPolling]);
+    void verifyServer(normalizedBaseUrl);
+
+    return () => {
+      stopPolling();
+      verifyRunIdRef.current += 1;
+      if (wakingTimerRef.current !== null) {
+        window.clearTimeout(wakingTimerRef.current);
+        wakingTimerRef.current = null;
+      }
+    };
+  }, [normalizedBaseUrl, startDownload, stopPolling, verifyServer]);
 
   const handlePaste = async () => {
     try {
@@ -174,10 +221,13 @@ export default function App() {
   };
 
   const handleSaveSettings = () => {
+    const cleanUrl = backendUrl.trim().replace(/\/+$/, '');
     localStorage.setItem(STORAGE_API_KEY, apiKey.trim());
-    localStorage.setItem(STORAGE_BACKEND_URL, backendUrl.trim());
+    localStorage.setItem(STORAGE_BACKEND_URL, cleanUrl);
+    setBackendUrl(cleanUrl);
     setShowSettings(false);
     setToastMsg('Paramètres enregistrés.');
+    void verifyServer(cleanUrl);
   };
 
   const handleUpdateYtDlp = async () => {
@@ -248,6 +298,26 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {serverStatus === 'waking' && (
+        <div className="info-box">
+          Réveil du serveur Render en cours (peut prendre jusqu’à ~45 s)...
+        </div>
+      )}
+
+      {serverStatus === 'offline' && (
+        <div className="error-box" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+          <span>Serveur hors ligne{serverError ? ` : ${serverError}` : '.'}</span>
+          <button
+            type="button"
+            className="link-btn"
+            style={{ color: '#fca5a5', textDecoration: 'underline', whiteSpace: 'nowrap' }}
+            onClick={() => void verifyServer(normalizedBaseUrl)}
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
 
       {showSettings && (
         <section className="card">

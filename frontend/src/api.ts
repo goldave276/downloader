@@ -31,6 +31,27 @@ async function parseError(response: Response): Promise<string> {
   return `Erreur serveur (${response.status})`;
 }
 
+export async function checkServerHealth(baseUrl: string, timeoutMs = 60_000): Promise<void> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${baseUrl}/api/health`, {
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`Serveur indisponible (${res.status}).`);
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Le serveur met trop de temps à répondre (démarrage en cours ou hors ligne).');
+    }
+    throw err instanceof Error ? err : new Error('Impossible de joindre le serveur.');
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function createDownloadJob(
   baseUrl: string,
   apiKey: string,
