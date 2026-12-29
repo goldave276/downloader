@@ -586,6 +586,37 @@ def _extract_x_fallback_video_url(page_url: str) -> tuple[str, str | None]:
     )
 
 
+def _resolve_cookies_path() -> Path | None:
+    """Résout cookies.txt via COOKIES_TXT_PATH, Secret File Render (/etc/secrets/cookies.txt), ou local."""
+    env_path = os.getenv("COOKIES_TXT_PATH", "").strip()
+    candidates = [
+        Path(env_path) if env_path else None,
+        Path("/etc/secrets/cookies.txt"),
+        Path(__file__).resolve().parent / "cookies.txt",
+    ]
+    for candidate in candidates:
+        if candidate and candidate.is_file():
+            return candidate
+    return None
+
+
+def _is_login_or_age_error(message: str) -> bool:
+    lower = message.lower()
+    return any(
+        token in lower
+        for token in (
+            "log in for access",
+            "login required",
+            "sign in to confirm",
+            "not be comfortable for some audiences",
+            "age-restricted",
+            "use --cookies",
+            "cookies-from-browser",
+            "requested content is not available, rate-limit reached or login required",
+        )
+    )
+
+
 def run_download(job_id: str) -> None:
     job = jobs.get(job_id)
     if not job:
@@ -619,9 +650,9 @@ def run_download(job_id: str) -> None:
         "progress_hooks": [on_progress],
     }
 
-    cookies_path = Path(__file__).resolve().parent / "cookies.txt"
-    has_cookies = cookies_path.is_file()
-    if has_cookies:
+    cookies_path = _resolve_cookies_path()
+    has_cookies = cookies_path is not None
+    if cookies_path is not None:
         ydl_opts["cookiefile"] = str(cookies_path)
 
     try:
@@ -642,6 +673,11 @@ def run_download(job_id: str) -> None:
                 fallback_url = _extract_fallback_video_url(job.url, cookies_path)
                 if not fallback_url:
                     hint = ""
+                    if _is_login_or_age_error(str(primary_exc)) and not has_cookies:
+                        raise RuntimeError(
+                            f"Cette vidéo {job.platform} est restreinte (âge, contenu sensible ou connexion requise) "
+                            "et nécessite cookies.txt sur le serveur."
+                        ) from primary_exc
                     if job.platform == "Instagram" and not has_cookies:
                         hint = " Ajoute cookies.txt si le compte ou le post demande une connexion."
                     raise RuntimeError(
@@ -650,6 +686,11 @@ def run_download(job_id: str) -> None:
                     )
             elif job.platform == "TikTok":
                 msg = str(primary_exc)
+                if _is_login_or_age_error(msg):
+                    raise RuntimeError(
+                        "Cette vidéo TikTok est restreinte (âge ou contenu sensible) et nécessite une connexion "
+                        "(cookies.txt sur le serveur)."
+                    ) from primary_exc
                 if "403" in msg or "Forbidden" in msg or "blocked" in msg.lower():
                     raise RuntimeError(
                         "TikTok a bloqué la requête (403). Vérifie que curl_cffi est installé et que yt-dlp est à jour."
