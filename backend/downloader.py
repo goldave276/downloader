@@ -450,6 +450,143 @@ def _extract_fallback_video_url(page_url: str, cookies_path: Path | None) -> str
     return None
 
 
+def _download_direct_asset(
+    asset_url: str,
+    dest_dir: Path,
+    base_name: str,
+    referer: str,
+    cookies_path: Path | None,
+    fallback_ext: str = ".jpg",
+) -> Path:
+    """Télécharge un fichier média (image/audio) en streaming avec contrôle anti-SSRF."""
+    _validate_public_url(asset_url)
+    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if cookies_path and cookies_path.is_file():
+        jar = http.cookiejar.MozillaCookieJar(str(cookies_path))
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+            handlers.append(urllib.request.HTTPCookieProcessor(jar))
+        except Exception:
+            pass
+
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(
+        asset_url,
+        headers={"User-Agent": BROWSER_UA, "Referer": referer},
+    )
+    with opener.open(req, timeout=25) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        ext_map = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "audio/mp4": ".m4a",
+            "audio/mpeg": ".mp3",
+            "audio/ogg": ".ogg",
+            "video/mp4": ".mp4",
+        }
+        ext = ext_map.get(ctype)
+        if not ext:
+            path_ext = Path(urllib.parse.urlparse(asset_url).path).suffix.lower()
+            ext = path_ext if path_ext in (".jpg", ".jpeg", ".png", ".webp", ".m4a", ".mp3", ".mp4") else fallback_ext
+        out_path = dest_dir / f"{base_name}{ext}"
+        with out_path.open("wb") as fh:
+            shutil.copyfileobj(resp, fh)
+    if not out_path.is_file() or out_path.stat().st_size == 0:
+        raise RuntimeError("Fichier média téléchargé vide.")
+    return out_path
+
+
+def _extract_instagram_media_fallback(
+    page_url: str,
+    cookies_path: Path | None,
+) -> tuple[str | None, str | None, str | None]:
+    """Extrait l'image (og:image) et/ou l'audio direct d'un post Instagram photo."""
+    handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if cookies_path and cookies_path.is_file():
+        jar = http.cookiejar.MozillaCookieJar(str(cookies_path))
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+            handlers.append(urllib.request.HTTPCookieProcessor(jar))
+        except Exception:
+            pass
+
+    opener = urllib.request.build_opener(*handlers)
+    image_url: str | None = None
+    audio_url: str | None = None
+    title: str | None = None
+
+    for ua in _PREVIEW_UAS:
+        req = urllib.request.Request(
+            page_url,
+            headers={
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+            },
+        )
+        try:
+            with opener.open(req, timeout=20) as resp:
+                raw_html = resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+
+        normalized = _normalize_embedded_html(raw_html)
+        if not title:
+            t_match = re.search(
+                r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+                normalized,
+                re.I,
+            ) or re.search(
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
+                normalized,
+                re.I,
+            )
+            if t_match:
+                title = html.unescape(t_match.group(1)).strip()[:80] or None
+
+        if not image_url:
+            img_match = re.search(
+                r'<meta[^>]+property=["\']og:image(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+                normalized,
+                re.I,
+            ) or re.search(
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image(?::secure_url)?["\']',
+                normalized,
+                re.I,
+            )
+            if img_match:
+                candidate = img_match.group(1).strip()
+                lower_cand = candidate.lower()
+                if "static.cdninstagram.com" not in lower_cand and "/rsrc.php/" not in lower_cand:
+                    try:
+                        image_url = _validate_public_url(candidate)
+                    except ValueError:
+                        image_url = None
+
+        if not audio_url:
+            aud_match = re.search(
+                r'"progressive_download_url"\s*:\s*"(https?://[^"]+)"',
+                normalized,
+                re.I,
+            ) or re.search(
+                r'(https?://[^"\'\s<>]+?\.(?:m4a|mp3)(?:\?[^"\'\s<>]*)?)',
+                normalized,
+                re.I,
+            )
+            if aud_match:
+                candidate = aud_match.group(1).strip()
+                try:
+                    audio_url = _validate_public_url(candidate)
+                except ValueError:
+                    audio_url = None
+
+        if image_url or audio_url:
+            break
+
+    return image_url, audio_url, title
+
+
 def _pick_fx_video_url(node: dict[str, Any], index: int = 0) -> str | None:
     media = node.get("media")
     if not isinstance(media, dict):
@@ -678,6 +815,40 @@ def run_download(job_id: str) -> None:
                             f"Cette vidéo {job.platform} est restreinte (âge, contenu sensible ou connexion requise) "
                             "et nécessite cookies.txt sur le serveur."
                         ) from primary_exc
+                    if job.platform == "Instagram":
+                        image_url, audio_url, ig_title = _extract_instagram_media_fallback(job.url, cookies_path)
+                        if image_url:
+                            asset_path = _download_direct_asset(
+                                image_url,
+                                job_dir,
+                                f"Instagram [{job_id[:8]}]",
+                                job.url,
+                                cookies_path,
+                                fallback_ext=".jpg",
+                            )
+                            job.title = ig_title or "Instagram photo"
+                            job.file_path = asset_path
+                            job.filename = asset_path.name
+                            job.download_token = secrets.token_urlsafe(24)
+                            job.progress = 100.0
+                            job.status = "ready"
+                            return
+                        if audio_url:
+                            asset_path = _download_direct_asset(
+                                audio_url,
+                                job_dir,
+                                f"Instagram [{job_id[:8]}]",
+                                job.url,
+                                cookies_path,
+                                fallback_ext=".m4a",
+                            )
+                            job.title = ig_title or "Instagram audio"
+                            job.file_path = asset_path
+                            job.filename = asset_path.name
+                            job.download_token = secrets.token_urlsafe(24)
+                            job.progress = 100.0
+                            job.status = "ready"
+                            return
                     if job.platform == "Instagram" and not has_cookies:
                         hint = " Ajoute cookies.txt si le compte ou le post demande une connexion."
                     raise RuntimeError(
@@ -716,7 +887,7 @@ def run_download(job_id: str) -> None:
 
         files = [p for p in job_dir.iterdir() if p.is_file()]
         if not files:
-            raise RuntimeError("Aucun fichier vidéo généré.")
+            raise RuntimeError("Aucun fichier média généré.")
 
         # Prend le .mp4 généré (ou le plus gros fichier)
         mp4s = [p for p in files if p.suffix.lower() == ".mp4"]

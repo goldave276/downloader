@@ -140,7 +140,14 @@ export default function App() {
               );
               pushHistory(latest);
               setIsBusy(false);
-              setToastMsg('Vidéo téléchargée en qualité maximale.');
+              const lowerName = (latest.filename ?? '').toLowerCase();
+              if (/\.(jpe?g|png|webp)$/.test(lowerName)) {
+                setToastMsg('Photo téléchargée (post sans flux vidéo).');
+              } else if (/\.(m4a|mp3|ogg)$/.test(lowerName)) {
+                setToastMsg('Audio téléchargé.');
+              } else {
+                setToastMsg('Vidéo téléchargée en qualité maximale.');
+              }
             } else if (latest.status === 'error') {
               stopPolling();
               setIsBusy(false);

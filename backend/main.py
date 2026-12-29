@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import logging
+import mimetypes
 import os
 import subprocess
 import sys
@@ -145,10 +146,11 @@ def download_job_file(
     if not token_ok:
         verify_api_key(x_api_key)
 
+    media_type, _ = mimetypes.guess_type(job.file_path.name)
     return FileResponse(
         path=job.file_path,
-        media_type="video/mp4",
-        filename=job.filename or "video.mp4",
+        media_type=media_type or "application/octet-stream",
+        filename=job.filename or job.file_path.name,
         background=BackgroundTask(cleanup_job_files, job_id),
     )
 
