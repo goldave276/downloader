@@ -543,11 +543,208 @@ def _mux_image_audio_to_mp4(image_path: Path, audio_path: Path, output_path: Pat
     )
 
 
+_IG_MOBILE_HEADERS = {
+    "x-ig-app-locale": "en_US",
+    "x-ig-device-locale": "en_US",
+    "x-ig-mapped-locale": "en_US",
+    "User-Agent": "Instagram 275.0.0.27.98 Android (33/13; 280dpi; 720x1423; Xiaomi; Redmi 7; onclite; qcom; en_US; 458229237)",
+    "Accept-Language": "en-US",
+    "x-fb-http-engine": "Liger",
+    "x-fb-client-ip": "True",
+    "x-fb-server-cluster": "True",
+}
+
+
+def _extract_instagram_shortcode(page_url: str) -> str | None:
+    path = urllib.parse.urlparse(page_url).path
+    match = re.search(r"/(?:p|reel|reels|tv)/([^/?#]+)", path)
+    return match.group(1) if match else None
+
+
+def _extract_audio_url_from_json(node: Any) -> str | None:
+    """Recherche récursive d'une URL audio progressive dans un payload JSON Instagram."""
+    if isinstance(node, dict):
+        for key in ("fast_start_progressive_download_url", "progressive_download_url"):
+            val = node.get(key)
+            if isinstance(val, str) and val.startswith("http"):
+                try:
+                    return _validate_public_url(val)
+                except ValueError:
+                    pass
+        for val in node.values():
+            found = _extract_audio_url_from_json(val)
+            if found:
+                return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _extract_audio_url_from_json(item)
+            if found:
+                return found
+    return None
+
+
+def _extract_image_url_from_ig_item(item: dict[str, Any]) -> str | None:
+    """Extrait l'URL image HD depuis un item Mobile API (image_versions2 ou carousel_media)."""
+    candidates = item.get("image_versions2", {}).get("candidates")
+    if isinstance(candidates, list) and candidates:
+        url = candidates[0].get("url")
+        if isinstance(url, str):
+            try:
+                return _validate_public_url(url)
+            except ValueError:
+                pass
+    carousel = item.get("carousel_media")
+    if isinstance(carousel, list) and carousel and isinstance(carousel[0], dict):
+        return _extract_image_url_from_ig_item(carousel[0])
+    return None
+
+
+def _extract_instagram_mobile_api(
+    shortcode: str,
+    opener: urllib.request.OpenerDirector,
+) -> tuple[str | None, str | None, str | None]:
+    """Cascade Cobalt Tier 1 : oembed -> media_id -> /api/v1/media/{id}/info/."""
+    oembed_url = f"https://i.instagram.com/api/v1/oembed/?url={urllib.parse.quote(f'https://www.instagram.com/p/{shortcode}/', safe='')}"
+    try:
+        req = urllib.request.Request(oembed_url, headers=_IG_MOBILE_HEADERS)
+        with opener.open(req, timeout=12) as resp:
+            oembed_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None, None, None
+
+    media_id = oembed_data.get("media_id")
+    if not media_id:
+        return None, None, None
+
+    info_url = f"https://i.instagram.com/api/v1/media/{urllib.parse.quote(str(media_id), safe='')}/info/"
+    try:
+        req = urllib.request.Request(info_url, headers=_IG_MOBILE_HEADERS)
+        with opener.open(req, timeout=12) as resp:
+            info_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None, None, None
+
+    items = info_data.get("items")
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        return None, None, None
+
+    item = items[0]
+    image_url = _extract_image_url_from_ig_item(item)
+    audio_url = _extract_audio_url_from_json(item)
+    caption = item.get("caption")
+    title = caption.get("text")[:80] if isinstance(caption, dict) and isinstance(caption.get("text"), str) else None
+    return image_url, audio_url, title
+
+
+def _extract_instagram_graphql(
+    shortcode: str,
+    opener: urllib.request.OpenerDirector,
+) -> tuple[str | None, str | None, str | None]:
+    """Cascade Cobalt Tier 2 : PolarisPostActionLoadPostQueryQuery via GraphQL."""
+    post_url = f"https://www.instagram.com/p/{shortcode}/"
+    try:
+        req = urllib.request.Request(
+            post_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-GB,en;q=0.9",
+            },
+        )
+        with opener.open(req, timeout=15) as resp:
+            page_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None, None, None
+
+    lsd_match = re.search(r'\["LSD",.*?,(\{.*?\}),\d+\]', page_html)
+    csrf_match = re.search(r'\["InstagramSecurityConfig",.*?,(\{.*?\}),\d+\]', page_html)
+    lsd_token = secrets.token_urlsafe(8)
+    csrf_token = ""
+    if lsd_match:
+        try:
+            lsd_token = json.loads(lsd_match.group(1)).get("token") or lsd_token
+        except Exception:
+            pass
+    if csrf_match:
+        try:
+            csrf_token = json.loads(csrf_match.group(1)).get("csrf_token") or ""
+        except Exception:
+            pass
+
+    gql_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-IG-App-ID": "936619743392459",
+        "X-FB-LSD": lsd_token,
+        "X-FB-Friendly-Name": "PolarisPostActionLoadPostQueryQuery",
+        "X-ASBD-ID": "129477",
+    }
+    if csrf_token:
+        gql_headers["X-CSRFToken"] = csrf_token
+
+    body = urllib.parse.urlencode(
+        {
+            "__d": "www",
+            "__a": "1",
+            "__user": "0",
+            "lsd": lsd_token,
+            "fb_api_caller_class": "RelayModern",
+            "fb_api_req_friendly_name": "PolarisPostActionLoadPostQueryQuery",
+            "variables": json.dumps(
+                {
+                    "shortcode": shortcode,
+                    "fetch_tagged_user_count": None,
+                    "hoisted_comment_id": None,
+                    "hoisted_reply_id": None,
+                }
+            ),
+            "server_timestamps": "true",
+            "doc_id": "8845758582119845",
+        }
+    ).encode("utf-8")
+
+    try:
+        req = urllib.request.Request("https://www.instagram.com/graphql/query", data=body, headers=gql_headers)
+        with opener.open(req, timeout=15) as resp:
+            gql_json = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None, None, None
+
+    data = gql_json.get("data") if isinstance(gql_json, dict) else None
+    if not isinstance(data, dict):
+        return None, None, None
+
+    media = data.get("xdt_shortcode_media") or data.get("shortcode_media")
+    if not isinstance(media, dict):
+        return None, None, None
+
+    image_url: str | None = None
+    display_url = media.get("display_url")
+    if isinstance(display_url, str):
+        try:
+            image_url = _validate_public_url(display_url)
+        except ValueError:
+            image_url = None
+    if not image_url:
+        edges = media.get("edge_sidecar_to_children", {}).get("edges")
+        if isinstance(edges, list) and edges and isinstance(edges[0], dict):
+            node_url = edges[0].get("node", {}).get("display_url")
+            if isinstance(node_url, str):
+                try:
+                    image_url = _validate_public_url(node_url)
+                except ValueError:
+                    pass
+
+    audio_url = _extract_audio_url_from_json(media)
+    return image_url, audio_url, None
+
+
 def _extract_instagram_media_fallback(
     page_url: str,
     cookies_path: Path | None,
 ) -> tuple[str | None, str | None, str | None]:
-    """Extrait l'image (og:image) et/ou l'audio direct d'un post Instagram photo."""
+    """Extrait l'image et l'audio d'un post Instagram (Mobile API -> GraphQL -> HTML fallback)."""
     handlers: list[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
     if cookies_path and cookies_path.is_file():
         jar = http.cookiejar.MozillaCookieJar(str(cookies_path))
@@ -561,6 +758,22 @@ def _extract_instagram_media_fallback(
     image_url: str | None = None
     audio_url: str | None = None
     title: str | None = None
+
+    shortcode = _extract_instagram_shortcode(page_url)
+    if shortcode:
+        m_img, m_aud, m_title = _extract_instagram_mobile_api(shortcode, opener)
+        image_url = image_url or m_img
+        audio_url = audio_url or m_aud
+        title = title or m_title
+
+        if not (image_url and audio_url):
+            g_img, g_aud, g_title = _extract_instagram_graphql(shortcode, opener)
+            image_url = image_url or g_img
+            audio_url = audio_url or g_aud
+            title = title or g_title
+
+    if image_url and audio_url:
+        return image_url, audio_url, title
 
     for ua in _PREVIEW_UAS:
         req = urllib.request.Request(
@@ -627,7 +840,7 @@ def _extract_instagram_media_fallback(
                 except ValueError:
                     audio_url = None
 
-        if image_url or audio_url:
+        if image_url and audio_url:
             break
 
     return image_url, audio_url, title
