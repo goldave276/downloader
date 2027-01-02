@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from starlette.background import BackgroundTask
 
 from downloader import cleanup_job_files, create_job, jobs, run_download
+from push import get_vapid_keys, send_job_push
 
 # Charge les variables du fichier .env s'il existe
 load_dotenv()
@@ -89,13 +90,30 @@ def verify_admin_key(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=403, detail="Action réservée à l'administrateur.")
 
 
+class PushKeys(BaseModel):
+    p256dh: str
+    auth: str
+
+
+class PushSubscriptionPayload(BaseModel):
+    endpoint: str
+    keys: PushKeys
+
+
 class CreateJobRequest(BaseModel):
     url: str
+    push_subscription: PushSubscriptionPayload | None = None
 
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/push/vapid-public-key")
+def get_vapid_public_key() -> dict[str, str]:
+    public_key, _, _ = get_vapid_keys()
+    return {"publicKey": public_key}
 
 
 async def _run_download_limited(job_id: str) -> None:
@@ -110,11 +128,31 @@ async def _run_download_limited(job_id: str) -> None:
             else:
                 logger.info("job_done id=%s platform=%s status=%s", job_id, job.platform, job.status)
 
+            if job.status in ("ready", "error") and job.push_subscription:
+                if job.status == "ready":
+                    push_title = "Téléchargement prêt"
+                    push_body = job.filename or job.title or f"Média {job.platform} prêt."
+                else:
+                    push_title = "Échec du téléchargement"
+                    push_body = job.error or "Une erreur est survenue."
+                await asyncio.to_thread(
+                    send_job_push,
+                    job.push_subscription,
+                    {
+                        "title": push_title,
+                        "body": push_body,
+                        "jobId": job.job_id,
+                        "status": job.status,
+                        "url": f"/?job={job_id}",
+                    },
+                )
+
 
 @app.post("/api/jobs", dependencies=[Depends(verify_api_key)])
 async def start_download(payload: CreateJobRequest) -> dict[str, object]:
     try:
-        job = create_job(payload.url)
+        sub_dict = payload.push_subscription.model_dump() if payload.push_subscription else None
+        job = create_job(payload.url, push_subscription=sub_dict)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

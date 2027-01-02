@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import time
 import urllib.error
@@ -91,6 +92,7 @@ class JobRecord:
     download_token: str | None = None
     error: str | None = None
     created_at: float = field(default_factory=time.time)
+    push_subscription: dict[str, Any] | None = None
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -110,14 +112,19 @@ class JobRecord:
 jobs: dict[str, JobRecord] = {}
 
 
-def create_job(raw_text: str) -> JobRecord:
+def create_job(raw_text: str, push_subscription: dict[str, Any] | None = None) -> JobRecord:
     cleanup_expired_jobs()
     url = extract_url(raw_text)
     if not url:
         raise ValueError("Aucune URL valide trouvée.")
 
     job_id = uuid.uuid4().hex
-    record = JobRecord(job_id=job_id, url=url, platform=detect_platform(url))
+    record = JobRecord(
+        job_id=job_id,
+        url=url,
+        platform=detect_platform(url),
+        push_subscription=push_subscription,
+    )
     jobs[job_id] = record
     return record
 
@@ -497,6 +504,45 @@ def _download_direct_asset(
     return out_path
 
 
+def _mux_image_audio_to_mp4(image_path: Path, audio_path: Path, output_path: Path) -> None:
+    """Mux une image fixe et une piste audio en vidéo MP4 compatible H.264/AAC."""
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loop",
+            "1",
+            "-framerate",
+            "1",
+            "-i",
+            str(image_path),
+            "-i",
+            str(audio_path),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "stillimage",
+            "-threads",
+            "1",
+            "-vf",
+            "scale='min(1080,iw)':-2:flags=fast_bilinear,format=yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ],
+        timeout=60,
+        check=True,
+        capture_output=True,
+    )
+
+
 def _extract_instagram_media_fallback(
     page_url: str,
     cookies_path: Path | None,
@@ -817,6 +863,38 @@ def run_download(job_id: str) -> None:
                         ) from primary_exc
                     if job.platform == "Instagram":
                         image_url, audio_url, ig_title = _extract_instagram_media_fallback(job.url, cookies_path)
+                        if image_url and audio_url:
+                            img_path = _download_direct_asset(
+                                image_url,
+                                job_dir,
+                                f"Instagram [{job_id[:8]}]_img",
+                                job.url,
+                                cookies_path,
+                                fallback_ext=".jpg",
+                            )
+                            aud_path = _download_direct_asset(
+                                audio_url,
+                                job_dir,
+                                f"Instagram [{job_id[:8]}]_aud",
+                                job.url,
+                                cookies_path,
+                                fallback_ext=".m4a",
+                            )
+                            mp4_path = job_dir / f"Instagram [{job_id[:8]}].mp4"
+                            job.status = "merging"
+                            job.progress = 90.0
+                            try:
+                                _mux_image_audio_to_mp4(img_path, aud_path, mp4_path)
+                            finally:
+                                img_path.unlink(missing_ok=True)
+                                aud_path.unlink(missing_ok=True)
+                            job.title = ig_title or "Instagram"
+                            job.file_path = mp4_path
+                            job.filename = f"Instagram [{job_id[:8]}].mp4"
+                            job.download_token = secrets.token_urlsafe(24)
+                            job.progress = 100.0
+                            job.status = "ready"
+                            return
                         if image_url:
                             asset_path = _download_direct_asset(
                                 image_url,

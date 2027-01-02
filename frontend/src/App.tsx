@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ApiError,
   checkServerHealth,
   createDownloadJob,
   downloadJobFile,
@@ -7,11 +8,65 @@ import {
   fetchJobStatus,
   triggerYtDlpUpdate,
 } from './api';
-import type { HistoryItem, JobRecord } from './types';
+import { ensurePushSubscription } from './push';
+import type { ActiveJobStorage, HistoryItem, JobRecord, PushSubscriptionPayload } from './types';
 
 const STORAGE_API_KEY = 'down_api_key';
 const STORAGE_BACKEND_URL = 'down_backend_url';
 const STORAGE_HISTORY = 'down_history';
+const STORAGE_ACTIVE_JOB = 'down_active_job';
+const ACTIVE_JOB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function saveActiveJob(job: JobRecord): void {
+  try {
+    const payload: ActiveJobStorage = {
+      job_id: job.job_id,
+      url: job.url,
+      platform: job.platform,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(STORAGE_ACTIVE_JOB, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+function loadActiveJob(): ActiveJobStorage | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_ACTIVE_JOB);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveJobStorage> | null;
+    if (
+      !parsed ||
+      typeof parsed.job_id !== 'string' ||
+      typeof parsed.url !== 'string' ||
+      typeof parsed.platform !== 'string' ||
+      typeof parsed.updatedAt !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      job_id: parsed.job_id,
+      url: parsed.url,
+      platform: parsed.platform,
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveJob(): void {
+  try {
+    localStorage.removeItem(STORAGE_ACTIVE_JOB);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isNonTerminalStatus(status: JobRecord['status']): boolean {
+  return status === 'queued' || status === 'downloading' || status === 'merging';
+}
 
 function loadHistory(): HistoryItem[] {
   try {
@@ -44,6 +99,13 @@ export default function App() {
   const verifyRunIdRef = useRef(0);
   const wakingTimerRef = useRef<number | null>(null);
   const autoShareHandledRef = useRef(false);
+  const activeJobRef = useRef<JobRecord | null>(null);
+  const downloadedJobIdsRef = useRef<Set<string>>(new Set());
+  const lastResumeRef = useRef<{ jobId: string; at: number }>({ jobId: '', at: 0 });
+
+  useEffect(() => {
+    activeJobRef.current = activeJob;
+  }, [activeJob]);
 
   const normalizedBaseUrl = backendUrl.trim().replace(/\/+$/, '');
 
@@ -97,11 +159,118 @@ export default function App() {
       downloadedAt: Date.now(),
     };
     setHistory((prev) => {
-      const next = [entry, ...prev].slice(0, 25);
+      const next = [entry, ...prev.filter((item) => item.id !== entry.id)].slice(0, 25);
       localStorage.setItem(STORAGE_HISTORY, JSON.stringify(next));
       return next;
     });
   }, []);
+
+  const applyJobResult = useCallback(
+    async (latest: JobRecord, runId: number): Promise<boolean> => {
+      if (pollRunIdRef.current !== runId) return false;
+      setActiveJob(latest);
+
+      if (latest.status === 'ready') {
+        stopPolling();
+        clearActiveJob();
+        setIsBusy(false);
+
+        if (!downloadedJobIdsRef.current.has(latest.job_id)) {
+          downloadedJobIdsRef.current.add(latest.job_id);
+          await downloadJobFile(
+            normalizedBaseUrl,
+            apiKey,
+            latest.job_id,
+            latest.filename ?? 'video.mp4',
+            latest.download_token,
+          );
+          pushHistory(latest);
+          const lowerName = (latest.filename ?? '').toLowerCase();
+          if (/\.(jpe?g|png|webp)$/.test(lowerName)) {
+            setToastMsg('Photo téléchargée (post sans flux vidéo).');
+          } else if (/\.(m4a|mp3|ogg)$/.test(lowerName)) {
+            setToastMsg('Audio téléchargé.');
+          } else {
+            setToastMsg('Vidéo téléchargée en qualité maximale.');
+          }
+        }
+        return false;
+      }
+
+      if (latest.status === 'error') {
+        stopPolling();
+        clearActiveJob();
+        setIsBusy(false);
+        setErrorMsg(latest.error ?? 'Échec du téléchargement.');
+        return false;
+      }
+
+      saveActiveJob(latest);
+      return true;
+    },
+    [apiKey, normalizedBaseUrl, pushHistory, stopPolling],
+  );
+
+  const handlePollError = useCallback(
+    (pollErr: unknown, runId: number) => {
+      if (pollRunIdRef.current !== runId) return;
+      stopPolling();
+      setIsBusy(false);
+      if (pollErr instanceof ApiError && pollErr.status === 404) {
+        clearActiveJob();
+        setActiveJob(null);
+        setErrorMsg('Tâche expirée ou serveur redémarré.');
+        return;
+      }
+      setErrorMsg(pollErr instanceof Error ? pollErr.message : 'Connexion perdue.');
+    },
+    [stopPolling],
+  );
+
+  const pollOnce = useCallback(
+    async (jobId: string, runId: number): Promise<void> => {
+      if (pollRunIdRef.current !== runId) return;
+      try {
+        const latest = await fetchJobStatus(normalizedBaseUrl, apiKey, jobId);
+        const shouldContinue = await applyJobResult(latest, runId);
+        if (shouldContinue && pollRunIdRef.current === runId) {
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce(jobId, runId);
+          }, 1000);
+        }
+      } catch (pollErr) {
+        handlePollError(pollErr, runId);
+      }
+    },
+    [apiKey, applyJobResult, handlePollError, normalizedBaseUrl],
+  );
+
+  const resumeJob = useCallback(
+    async (jobId: string) => {
+      const trimmedId = jobId.trim();
+      if (!trimmedId) return;
+
+      stopPolling();
+      const runId = ++pollRunIdRef.current;
+      setErrorMsg(null);
+      setIsBusy(true);
+
+      try {
+        const latest = await fetchJobStatus(normalizedBaseUrl, apiKey, trimmedId);
+        if (pollRunIdRef.current !== runId) return;
+        setUrlInput((prev) => prev || latest.url);
+        const shouldContinue = await applyJobResult(latest, runId);
+        if (shouldContinue && pollRunIdRef.current === runId) {
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce(latest.job_id, runId);
+          }, 1000);
+        }
+      } catch (pollErr) {
+        handlePollError(pollErr, runId);
+      }
+    },
+    [apiKey, applyJobResult, handlePollError, normalizedBaseUrl, pollOnce, stopPolling],
+  );
 
   const startDownload = useCallback(
     async (rawText: string) => {
@@ -112,68 +281,45 @@ export default function App() {
       }
 
       stopPolling();
+      const runId = ++pollRunIdRef.current;
       setErrorMsg(null);
       setToastMsg(null);
       setIsBusy(true);
       setUrlInput(cleanUrl);
 
       try {
-        const created = await createDownloadJob(normalizedBaseUrl, apiKey, cleanUrl);
+        let pushSubscription: PushSubscriptionPayload | null = null;
+        try {
+          pushSubscription = await ensurePushSubscription(normalizedBaseUrl);
+        } catch {
+          pushSubscription = null;
+        }
+        if (pollRunIdRef.current !== runId) return;
+
+        const created = await createDownloadJob(
+          normalizedBaseUrl,
+          apiKey,
+          cleanUrl,
+          pushSubscription,
+        );
+        if (pollRunIdRef.current !== runId) return;
+
         setActiveJob(created);
+        saveActiveJob(created);
 
-        const runId = ++pollRunIdRef.current;
-        const pollOnce = async () => {
-          if (pollRunIdRef.current !== runId) return;
-          try {
-            const latest = await fetchJobStatus(normalizedBaseUrl, apiKey, created.job_id);
-            if (pollRunIdRef.current !== runId) return;
-            setActiveJob(latest);
-
-            if (latest.status === 'ready') {
-              stopPolling();
-              await downloadJobFile(
-                normalizedBaseUrl,
-                apiKey,
-                latest.job_id,
-                latest.filename ?? 'video.mp4',
-                latest.download_token,
-              );
-              pushHistory(latest);
-              setIsBusy(false);
-              const lowerName = (latest.filename ?? '').toLowerCase();
-              if (/\.(jpe?g|png|webp)$/.test(lowerName)) {
-                setToastMsg('Photo téléchargée (post sans flux vidéo).');
-              } else if (/\.(m4a|mp3|ogg)$/.test(lowerName)) {
-                setToastMsg('Audio téléchargé.');
-              } else {
-                setToastMsg('Vidéo téléchargée en qualité maximale.');
-              }
-            } else if (latest.status === 'error') {
-              stopPolling();
-              setIsBusy(false);
-              setErrorMsg(latest.error ?? 'Échec du téléchargement.');
-            } else {
-              pollTimerRef.current = window.setTimeout(() => {
-                void pollOnce();
-              }, 1000);
-            }
-          } catch (pollErr) {
-            if (pollRunIdRef.current !== runId) return;
-            stopPolling();
-            setIsBusy(false);
-            setErrorMsg(pollErr instanceof Error ? pollErr.message : 'Connexion perdue.');
-          }
-        };
-
-        pollTimerRef.current = window.setTimeout(() => {
-          void pollOnce();
-        }, 1000);
+        const shouldContinue = await applyJobResult(created, runId);
+        if (shouldContinue && pollRunIdRef.current === runId) {
+          pollTimerRef.current = window.setTimeout(() => {
+            void pollOnce(created.job_id, runId);
+          }, 1000);
+        }
       } catch (err) {
+        if (pollRunIdRef.current !== runId) return;
         setIsBusy(false);
         setErrorMsg(err instanceof Error ? err.message : 'Erreur inconnue.');
       }
     },
-    [apiKey, normalizedBaseUrl, pushHistory, stopPolling],
+    [apiKey, applyJobResult, normalizedBaseUrl, pollOnce, stopPolling],
   );
 
   useEffect(() => {
@@ -194,13 +340,29 @@ export default function App() {
     }
 
     const params = new URLSearchParams(window.location.search);
-    const candidates = [params.get('url'), params.get('text'), params.get('title')]
-      .map((v) => v?.trim() ?? '')
-      .filter(Boolean);
-    const sharedRaw = candidates.find((v) => extractUrlFromText(v) !== null) ?? candidates[0];
-    if (sharedRaw) {
+    const jobParam = params.get('job')?.trim();
+    if (jobParam) {
       window.history.replaceState({}, '', '/');
-      void startDownload(sharedRaw);
+      void resumeJob(jobParam);
+    } else {
+      const candidates = [params.get('url'), params.get('text'), params.get('title')]
+        .map((v) => v?.trim() ?? '')
+        .filter(Boolean);
+      const sharedRaw = candidates.find((v) => extractUrlFromText(v) !== null) ?? candidates[0];
+      if (sharedRaw) {
+        window.history.replaceState({}, '', '/');
+        void startDownload(sharedRaw);
+      } else {
+        const storedJob = loadActiveJob();
+        if (storedJob) {
+          if (Date.now() - storedJob.updatedAt <= ACTIVE_JOB_MAX_AGE_MS) {
+            setUrlInput((prev) => prev || storedJob.url);
+            void resumeJob(storedJob.job_id);
+          } else {
+            clearActiveJob();
+          }
+        }
+      }
     }
 
     void verifyServer(normalizedBaseUrl);
@@ -213,7 +375,51 @@ export default function App() {
         wakingTimerRef.current = null;
       }
     };
-  }, [normalizedBaseUrl, startDownload, stopPolling, verifyServer]);
+  }, [normalizedBaseUrl, resumeJob, startDownload, stopPolling, verifyServer]);
+
+  useEffect(() => {
+    const tryResumeActive = () => {
+      const current = activeJobRef.current;
+      if (!current || !isNonTerminalStatus(current.status)) return;
+      const now = Date.now();
+      if (lastResumeRef.current.jobId === current.job_id && now - lastResumeRef.current.at < 300) {
+        return;
+      }
+      lastResumeRef.current = { jobId: current.job_id, at: now };
+      void resumeJob(current.job_id);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        tryResumeActive();
+      }
+    };
+
+    const onFocus = () => {
+      tryResumeActive();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [resumeJob]);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent<unknown>) => {
+      const data = event.data as { type?: unknown; jobId?: unknown } | null;
+      if (data && data.type === 'OPEN_JOB' && typeof data.jobId === 'string' && data.jobId) {
+        void resumeJob(data.jobId);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', onSwMessage);
+    };
+  }, [resumeJob]);
 
   const handlePaste = async () => {
     try {
@@ -253,6 +459,7 @@ export default function App() {
 
   const cancelDownload = () => {
     stopPolling();
+    clearActiveJob();
     setIsBusy(false);
     setActiveJob(null);
     setToastMsg('Suivi annulé.');
