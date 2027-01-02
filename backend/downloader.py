@@ -214,11 +214,14 @@ def _needs_redirect_resolution(url: str) -> bool:
 
 def _resolve_redirects(url: str) -> str:
     """Suit les redirections des liens courts/de partage avec contrôle anti-SSRF à chaque saut."""
+    parsed = urllib.parse.urlparse(url)
+    is_ig_share = _host_matches((parsed.hostname or "").lower(), ("instagram.com",)) and (parsed.path or "").lower().startswith("/share/")
+    ua = "curl/7.88.1" if is_ig_share else BROWSER_UA
     opener = urllib.request.build_opener(_SafeRedirectHandler())
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": BROWSER_UA,
+            "User-Agent": ua,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
         },
@@ -272,8 +275,6 @@ def _check_unsupported_media_url(url: str, platform: str, has_cookies: bool) -> 
     """Échoue tôt avec un message français clair pour les formats non vidéo ou protégés."""
     path = (urllib.parse.urlparse(url).path or "").lower()
     if platform == "TikTok":
-        if re.search(r"/photo/\d+", path):
-            raise RuntimeError("Ce lien TikTok est un carrousel photo (non pris en charge en vidéo).")
         if re.search(r"/@[^/]+/live/?$|^/share/live/\d+", path):
             raise RuntimeError("Les directs TikTok ne sont pas pris en charge.")
         if path.startswith("/music/"):
@@ -972,6 +973,36 @@ def _extract_x_fallback_video_url(page_url: str) -> tuple[str, str | None]:
                     return url, title
             saw_tweet_without_video = True
 
+    # Tier 3 Cobalt : Twitter Syndication API (ne nécessite pas de token)
+    try:
+        syn_url = f"https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&token=42"
+        syn_req = urllib.request.Request(
+            syn_url,
+            headers={"User-Agent": BROWSER_UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(syn_req, timeout=12) as resp:
+            syn_data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(syn_data, dict):
+            title = (syn_data.get("text") or "").strip()[:80] or None
+            media_details = syn_data.get("mediaDetails")
+            if isinstance(media_details, list):
+                for item in media_details:
+                    if not isinstance(item, dict):
+                        continue
+                    variants = item.get("video_info", {}).get("variants")
+                    if isinstance(variants, list):
+                        mp4s = [
+                            v for v in variants
+                            if isinstance(v, dict)
+                            and v.get("content_type") == "video/mp4"
+                            and isinstance(v.get("url"), str)
+                        ]
+                        if mp4s:
+                            best = max(mp4s, key=lambda v: int(v.get("bitrate") or 0))
+                            return _validate_public_url(best["url"]), title
+    except Exception:
+        pass
+
     if saw_tweet_without_video:
         raise RuntimeError("Ce post X ne contient aucune vidéo téléchargeable.")
     if saw_not_found and not saw_blocked:
@@ -980,6 +1011,222 @@ def _extract_x_fallback_video_url(page_url: str) -> tuple[str, str | None]:
     raise RuntimeError(
         f"Impossible d'extraire la vidéo depuis X (post privé, sans vidéo ou bloqué){detail}."
     )
+
+
+def _extract_tiktok_media_fallback(page_url: str) -> tuple[str | None, str | None, str | None]:
+    """Extrait imagePost (photo) + music.playUrl depuis __UNIVERSAL_DATA_FOR_REHYDRATION__ (méthode Cobalt)."""
+    m = re.search(r"/(?:video|photo)/(\d+)", page_url)
+    target_url = f"https://www.tiktok.com/@i/video/{m.group(1)}" if m else page_url
+    try:
+        req = urllib.request.Request(
+            target_url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None, None, None
+
+    script_match = re.search(
+        r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+        raw_html,
+        re.S,
+    )
+    if not script_match:
+        return None, None, None
+
+    try:
+        payload = json.loads(script_match.group(1))
+    except Exception:
+        return None, None, None
+
+    detail = (
+        payload.get("__DEFAULT_SCOPE__", {})
+        .get("webapp.video-detail", {})
+        .get("itemInfo", {})
+        .get("itemStruct")
+    )
+    if not isinstance(detail, dict):
+        return None, None, None
+
+    title = (detail.get("desc") or "").strip()[:80] or None
+    image_url: str | None = None
+    images = detail.get("imagePost", {}).get("images")
+    if isinstance(images, list) and images and isinstance(images[0], dict):
+        url_list = images[0].get("imageURL", {}).get("urlList")
+        if isinstance(url_list, list) and url_list:
+            preferred = next((u for u in url_list if isinstance(u, str) and ".jpeg" in u.lower()), url_list[0])
+            if isinstance(preferred, str):
+                try:
+                    image_url = _validate_public_url(preferred)
+                except ValueError:
+                    image_url = None
+
+    audio_url: str | None = None
+    play_url = detail.get("music", {}).get("playUrl")
+    if isinstance(play_url, str) and play_url.startswith("http"):
+        try:
+            audio_url = _validate_public_url(play_url)
+        except ValueError:
+            audio_url = None
+
+    return image_url, audio_url, title
+
+
+def _extract_pinterest_media_fallback(page_url: str) -> tuple[str | None, str | None, str | None]:
+    """Extrait vidéo v1.pinimg.com ou image i.pinimg.com depuis un pin Pinterest (méthode Cobalt)."""
+    try:
+        req = urllib.request.Request(
+            page_url,
+            headers={"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None, None, None
+
+    vid_match = re.search(r'"url"\s*:\s*"(https://v1\.pinimg\.com/videos/[^"]+)"', raw_html)
+    if vid_match:
+        try:
+            return _validate_public_url(vid_match.group(1).replace("\\u002F", "/")), None, None
+        except ValueError:
+            pass
+
+    img_matches = re.findall(r'(https://i\.pinimg\.com/[^\s"\'<>]+\.(?:jpg|jpeg|png|gif|webp))', raw_html, re.I)
+    if img_matches:
+        preferred = next((u for u in img_matches if "/originals/" in u), img_matches[0])
+        try:
+            return None, _validate_public_url(preferred), None
+        except ValueError:
+            pass
+    return None, None, None
+
+
+def _extract_snapchat_media_fallback(page_url: str) -> tuple[str | None, str | None, str | None]:
+    """Extrait vidéo ou photo Snapchat depuis __NEXT_DATA__ (méthode Cobalt)."""
+    try:
+        req = urllib.request.Request(
+            page_url,
+            headers={"User-Agent": BROWSER_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_html = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return None, None, None
+
+    script_match = re.search(
+        r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+        raw_html,
+        re.S,
+    )
+    if not script_match:
+        return None, None, None
+
+    try:
+        data = json.loads(script_match.group(1))
+    except Exception:
+        return None, None, None
+
+    video_url: str | None = None
+    image_url: str | None = None
+
+    def _walk(node: Any) -> None:
+        nonlocal video_url, image_url
+        if isinstance(node, dict):
+            snap_urls = node.get("snapUrls")
+            if isinstance(snap_urls, dict):
+                media_url = snap_urls.get("mediaUrl")
+                if isinstance(media_url, str) and media_url.startswith("http"):
+                    try:
+                        validated = _validate_public_url(media_url)
+                        if node.get("snapMediaType") == 0 and not image_url:
+                            image_url = validated
+                        elif not video_url:
+                            video_url = validated
+                    except ValueError:
+                        pass
+            for k in ("contentUrl", "videoUrl"):
+                val = node.get(k)
+                if isinstance(val, str) and val.startswith("http") and not video_url:
+                    try:
+                        video_url = _validate_public_url(val)
+                    except ValueError:
+                        pass
+            for val in node.values():
+                if video_url:
+                    return
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                if video_url:
+                    return
+                _walk(item)
+
+    _walk(data)
+    return video_url, image_url, None
+
+
+def _finalize_direct_media(
+    job: JobRecord,
+    job_dir: Path,
+    image_url: str | None,
+    audio_url: str | None,
+    title: str | None,
+    cookies_path: Path | None,
+) -> bool:
+    """Télécharge image/audio directs et fusionne en MP4 si les deux sont présents."""
+    if image_url and audio_url:
+        img_path = _download_direct_asset(
+            image_url, job_dir, f"{job.platform} [{job.job_id[:8]}]_img", job.url, cookies_path, fallback_ext=".jpg"
+        )
+        aud_path = _download_direct_asset(
+            audio_url, job_dir, f"{job.platform} [{job.job_id[:8]}]_aud", job.url, cookies_path, fallback_ext=".m4a"
+        )
+        mp4_path = job_dir / f"{job.platform} [{job.job_id[:8]}].mp4"
+        job.status = "merging"
+        job.progress = 90.0
+        try:
+            _mux_image_audio_to_mp4(img_path, aud_path, mp4_path)
+        finally:
+            img_path.unlink(missing_ok=True)
+            aud_path.unlink(missing_ok=True)
+        job.title = title or job.platform
+        job.file_path = mp4_path
+        job.filename = mp4_path.name
+        job.download_token = secrets.token_urlsafe(24)
+        job.progress = 100.0
+        job.status = "ready"
+        return True
+
+    if image_url:
+        asset_path = _download_direct_asset(
+            image_url, job_dir, f"{job.platform} [{job.job_id[:8]}]", job.url, cookies_path, fallback_ext=".jpg"
+        )
+        job.title = title or f"{job.platform} photo"
+        job.file_path = asset_path
+        job.filename = asset_path.name
+        job.download_token = secrets.token_urlsafe(24)
+        job.progress = 100.0
+        job.status = "ready"
+        return True
+
+    if audio_url:
+        asset_path = _download_direct_asset(
+            audio_url, job_dir, f"{job.platform} [{job.job_id[:8]}]", job.url, cookies_path, fallback_ext=".m4a"
+        )
+        job.title = title or f"{job.platform} audio"
+        job.file_path = asset_path
+        job.filename = asset_path.name
+        job.download_token = secrets.token_urlsafe(24)
+        job.progress = 100.0
+        job.status = "ready"
+        return True
+
+    return False
 
 
 def _resolve_cookies_path() -> Path | None:
@@ -1076,77 +1323,34 @@ def run_download(job_id: str) -> None:
                         ) from primary_exc
                     if job.platform == "Instagram":
                         image_url, audio_url, ig_title = _extract_instagram_media_fallback(job.url, cookies_path)
-                        if image_url and audio_url:
-                            img_path = _download_direct_asset(
-                                image_url,
-                                job_dir,
-                                f"Instagram [{job_id[:8]}]_img",
-                                job.url,
-                                cookies_path,
-                                fallback_ext=".jpg",
-                            )
-                            aud_path = _download_direct_asset(
-                                audio_url,
-                                job_dir,
-                                f"Instagram [{job_id[:8]}]_aud",
-                                job.url,
-                                cookies_path,
-                                fallback_ext=".m4a",
-                            )
-                            mp4_path = job_dir / f"Instagram [{job_id[:8]}].mp4"
-                            job.status = "merging"
-                            job.progress = 90.0
-                            try:
-                                _mux_image_audio_to_mp4(img_path, aud_path, mp4_path)
-                            finally:
-                                img_path.unlink(missing_ok=True)
-                                aud_path.unlink(missing_ok=True)
-                            job.title = ig_title or "Instagram"
-                            job.file_path = mp4_path
-                            job.filename = f"Instagram [{job_id[:8]}].mp4"
-                            job.download_token = secrets.token_urlsafe(24)
-                            job.progress = 100.0
-                            job.status = "ready"
+                        if _finalize_direct_media(job, job_dir, image_url, audio_url, ig_title, cookies_path):
                             return
-                        if image_url:
-                            asset_path = _download_direct_asset(
-                                image_url,
-                                job_dir,
-                                f"Instagram [{job_id[:8]}]",
-                                job.url,
-                                cookies_path,
-                                fallback_ext=".jpg",
-                            )
-                            job.title = ig_title or "Instagram photo"
-                            job.file_path = asset_path
-                            job.filename = asset_path.name
-                            job.download_token = secrets.token_urlsafe(24)
-                            job.progress = 100.0
-                            job.status = "ready"
+                    elif job.platform == "Pinterest":
+                        pin_vid, pin_img, pin_title = _extract_pinterest_media_fallback(job.url)
+                        if pin_vid:
+                            fallback_url = pin_vid
+                            fallback_title = pin_title
+                        elif _finalize_direct_media(job, job_dir, pin_img, None, pin_title, cookies_path):
                             return
-                        if audio_url:
-                            asset_path = _download_direct_asset(
-                                audio_url,
-                                job_dir,
-                                f"Instagram [{job_id[:8]}]",
-                                job.url,
-                                cookies_path,
-                                fallback_ext=".m4a",
-                            )
-                            job.title = ig_title or "Instagram audio"
-                            job.file_path = asset_path
-                            job.filename = asset_path.name
-                            job.download_token = secrets.token_urlsafe(24)
-                            job.progress = 100.0
-                            job.status = "ready"
+                    elif job.platform == "Snapchat":
+                        snap_vid, snap_img, snap_title = _extract_snapchat_media_fallback(job.url)
+                        if snap_vid:
+                            fallback_url = snap_vid
+                            fallback_title = snap_title
+                        elif _finalize_direct_media(job, job_dir, snap_img, None, snap_title, cookies_path):
                             return
-                    if job.platform == "Instagram" and not has_cookies:
-                        hint = " Ajoute cookies.txt si le compte ou le post demande une connexion."
-                    raise RuntimeError(
-                        f"Impossible d'extraire la vidéo depuis {job.platform} "
-                        f"(post privé, sans vidéo ou bloqué par la plateforme).{hint}"
-                    )
+
+                    if not fallback_url:
+                        if job.platform == "Instagram" and not has_cookies:
+                            hint = " Ajoute cookies.txt si le compte ou le post demande une connexion."
+                        raise RuntimeError(
+                            f"Impossible d'extraire la vidéo depuis {job.platform} "
+                            f"(post privé, sans vidéo ou bloqué par la plateforme).{hint}"
+                        )
             elif job.platform == "TikTok":
+                tt_img, tt_aud, tt_title = _extract_tiktok_media_fallback(job.url)
+                if _finalize_direct_media(job, job_dir, tt_img, tt_aud, tt_title, cookies_path):
+                    return
                 msg = str(primary_exc)
                 if _is_login_or_age_error(msg):
                     raise RuntimeError(
